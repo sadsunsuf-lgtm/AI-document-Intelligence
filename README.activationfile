@@ -1,0 +1,9 @@
+# 🤖 AI Document Intelligence
+
+## 🚀 How to Start the Project
+Follow these steps every time you open VS Code:
+
+1. **Open Terminal** (Ctrl + `)
+2. **Activate Environment**:
+   ```powershell
+   .\ai_env\Scripts\activate
