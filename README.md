@@ -25,7 +25,7 @@
 
 - **Frontend:** Streamlit
 - **Orchestration:** LangChain 1.x (`langchain-core`, `langchain-text-splitters`, `langchain-groq`)
-- **LLM:** Groq **Llama-3.1-8B-Instant** (temperature 0.1)
+- **LLM:** Groq **openai/gpt-oss-20b** by default (temperature 0.1); change it with `GROQ_MODEL`
 - **Vector search:** FAISS
 - **Embeddings:** HuggingFace `all-MiniLM-L6-v2` (sentence-transformers)
 - **Parsing:** pypdf (per page), python-docx (per paragraph and table row)
@@ -43,6 +43,12 @@ GROQ_API_KEY = "your-key-here"
 ```
 
 On Streamlit Cloud, paste the same line into **App settings → Secrets** instead.
+
+Groq retires models from time to time. If you see a "model not found" error, pick a current model at [console.groq.com/docs/models](https://console.groq.com/docs/models) and add it to the same secrets:
+
+```toml
+GROQ_MODEL = "openai/gpt-oss-20b"
+```
 
 ```bash
 streamlit run app.py

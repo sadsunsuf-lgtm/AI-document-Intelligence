@@ -4,11 +4,14 @@ The model only sees numbered passages labelled with their file and location,
 is told to answer from them alone, and every quote in its answer is checked
 against the source text afterwards.
 """
+import os
 import re
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-DEFAULT_MODEL = "llama-3.1-8b-instant"
+# Groq retires models regularly (llama-3.1-8b-instant was shut down on 16 Aug 2026).
+# Override without code changes by setting GROQ_MODEL in Streamlit secrets or the environment.
+DEFAULT_MODEL = "openai/gpt-oss-20b"
 CHAT_K = 6                     # passages retrieved per question
 BRIEF_CONTEXT_CHARS = 14000    # stays inside Groq free-tier token limits
 
@@ -88,9 +91,13 @@ class QueryEngine:
         self.units = units or []          # full pages/paragraphs, used for briefs and quote checks
         self.llm = llm
 
-    def initialize_llm(self, groq_api_key, model=DEFAULT_MODEL):
+    def initialize_llm(self, groq_api_key, model=None):
         from langchain_groq import ChatGroq
-        self.llm = ChatGroq(model=model, api_key=groq_api_key, temperature=0.1, max_tokens=2048)
+        model = model or os.environ.get("GROQ_MODEL") or DEFAULT_MODEL
+        extra = {"reasoning_effort": "low"} if model.startswith("openai/gpt-oss") else {}
+        # max_tokens also covers the model's hidden reasoning, so leave room for both
+        self.llm = ChatGroq(model=model, api_key=groq_api_key, temperature=0.1, max_tokens=4096, **extra)
+        self.model = model
         return True
 
     # ---------- helpers ----------
@@ -98,8 +105,19 @@ class QueryEngine:
     def _ask(self, system, prompt):
         if self.llm is None:
             raise RuntimeError("Groq API key required: call initialize_llm first")
-        reply = self.llm.invoke([SystemMessage(content=system), HumanMessage(content=prompt)])
-        return getattr(reply, "content", str(reply))
+        try:
+            reply = self.llm.invoke([SystemMessage(content=system), HumanMessage(content=prompt)])
+        except Exception as exc:
+            if "model_not_found" in str(exc) or "decommissioned" in str(exc):
+                raise RuntimeError(
+                    "Groq no longer offers the model '%s'. Pick a current one at console.groq.com/docs/models "
+                    "and set GROQ_MODEL in your Streamlit secrets." % getattr(self, "model", "?")) from exc
+            raise
+        text = getattr(reply, "content", str(reply)) or ""
+        if not text.strip():
+            raise RuntimeError("The model returned an empty answer (it may have run out of tokens). Try again "
+                               "or ask a narrower question.")
+        return text
 
     def check_quotes(self, answer, docs):
         """Return {"total", "found", "missing": [quotes not in the documents]}."""

@@ -28,11 +28,11 @@ def get_embeddings():
     return load_embeddings()
 
 
-def secret_key():
+def secret(name):
     try:
-        return st.secrets.get("GROQ_API_KEY", "")
+        return st.secrets.get(name, "") or os.environ.get(name, "")
     except Exception:          # no secrets file configured
-        return os.environ.get("GROQ_API_KEY", "")
+        return os.environ.get(name, "")
 
 
 def quote_badge(check):
@@ -64,7 +64,7 @@ for key, default in {"messages": [], "query_engine": None, "brief": None, "doc_i
 # --- 3. SIDEBAR ---
 with st.sidebar:
     st.title("📄 Control Panel")
-    api_key = st.text_input("Groq API Key", value=secret_key(), type="password",
+    api_key = st.text_input("Groq API Key", value=secret("GROQ_API_KEY"), type="password",
                             help="Set GROQ_API_KEY in Streamlit secrets so you don't have to paste it.")
     st.divider()
     uploads = st.file_uploader("Upload documents", type=[e.lstrip(".") for e in SUPPORTED],
@@ -90,7 +90,7 @@ with st.sidebar:
             with st.spinner("Building search index..."):
                 store = VectorStoreManager(embeddings=get_embeddings()).create_vector_store(result.chunks)
                 engine = QueryEngine(store, units=result.units)
-                engine.initialize_llm(api_key)
+                engine.initialize_llm(api_key, model=secret("GROQ_MODEL") or None)
             st.session_state.query_engine = engine
             st.session_state.messages, st.session_state.brief = [], None
             st.session_state.doc_info = {
