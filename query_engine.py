@@ -54,21 +54,22 @@ REPORT_FOCUS = {
 BRIEF_FOCUS = REPORT_FOCUS          # kept for older imports
 
 FACTS_TABLE = ("A table with columns: Fact | Value | Evidence | Source. Evidence is an exact quote that "
-               "contains the value (for a table value, the whole row with its label). Up to 12 rows.")
+               "contains the value (for a table value, the whole row with its label, writing spaces instead of "
+               "any | characters). The Fact must name exactly what the document says the value is, including "
+               "what it belongs to (e.g. 'entropy of the covering shift', not just 'entropy'). Up to 10 rows.")
 
+# Each brief is written in two requests so the output never runs out of tokens.
 BRIEF_TYPES = {
-    "Report or business document": """Write an executive brief in Markdown with exactly these sections:
-
-## 1. Summary
+    "Report or business document": ("an executive brief", [
+        """## 1. Summary
 3-5 sentences: what the documents are and what they conclude, decide or ask for. Cite each sentence.
 
 ## 2. Key facts and numbers
 {facts}
 
 ## 3. Risks
-A table with columns: Risk | Severity (High/Medium/Low) | Evidence (exact quote + citation). Only risks the text itself shows; a question or an "if" sentence is not evidence of a risk.
-
-## 4. Contradictions and gaps
+A table with columns: Risk | Severity (High/Medium/Low) | Evidence (exact quote + citation). Only risks the text itself shows; a question or an "if" sentence is not evidence of a risk.""",
+        """## 4. Contradictions and gaps
 Contradictions: only two statements about the same thing that disagree, each quoted and cited. If there are none, write "No contradictions found."
 Gaps: information a reader of this kind of document would expect and that is missing.
 
@@ -76,31 +77,27 @@ Gaps: information a reader of this kind of document would expect and that is mis
 A table with columns: Action | Owner | Deadline | Source. Only actions the documents state. Write "not stated" for missing owners or deadlines. If the documents state no actions, write "None stated in the documents."
 
 ## 6. Open questions
-Numbered questions the reader should ask next because the documents don't answer them.
-
-{focus}""",
-    "Research paper": """Write a research-paper brief in Markdown with exactly these sections:
-
-## 1. Summary
+Numbered questions the reader should ask next because the documents don't answer them."""]),
+    "Research paper": ("a research-paper brief", [
+        """## 1. Summary
 3-5 sentences: the question the paper asks, how, and its main findings. Cite each sentence.
 
 ## 2. Main claims
 Numbered claims the authors make, each with an exact quote and citation.
 
 ## 3. Method
-Data, model or system studied, methods and key settings, with citations.
+The system or data studied (with its size or dimension as the paper states it), methods and key settings, with citations.
 
 ## 4. Key results and numbers
-{facts}
-
-## 5. Limitations stated by the authors
+{facts}""",
+        """## 5. Limitations stated by the authors
 Each quoted and cited. Only what the authors say.
 
 ## 6. Further work stated by the authors
 Each quoted and cited. If none is stated, write "None stated in the paper."
 
 ## 7. Open questions
-Numbered questions a reader might ask that the paper leaves open.""",
+Numbered questions a reader might ask that the paper leaves open."""]),
 }
 
 NOTES_PROMPT = """Make notes on the passages above for a later brief. Output only bullet lines in this form:
@@ -118,18 +115,27 @@ BRIEF_QUERIES = [
 ]
 
 _NUM_SEP = re.compile(r"(?<=\d)[\s\u202f\u2009\u00a0,](?=\d{3}(?!\d))")
+_SUPERSCRIPTS = str.maketrans("\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079\u207b\u207a",
+                              "0123456789-+")
+
+
+def _clean(text):
+    """Remove formatting that PDF/Markdown conversion adds: HTML tags, markdown emphasis,
+    superscript digits, spaced-out decimals ("0 . 4812") and unusual dashes."""
+    text = re.sub(r"<[^>]{1,20}>", "", text or "")
+    text = text.translate(_SUPERSCRIPTS).replace("_", "").replace("*", "")
+    text = re.sub("[\u2010\u2011\u2012\u2013\u2014\u2212]", "-", text)
+    return re.sub(r"(\d)\s*\.\s*(\d)", r"\1.\2", text)
 
 
 def _norm(text):
-    text = (text or "").replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
-    text = text.replace("\u2212", "-").replace("\u2013", "-")
-    return re.sub(r"\s+", " ", text).strip().lower()
+    """For quote matching: letters and digits only, so spacing, punctuation and formatting don't matter."""
+    return "".join(ch for ch in _clean(text).lower() if ch.isalnum())
 
 
 def _numbers(text):
     """Numbers in a cell, with thousands separators removed ("15 138" -> "15138")."""
-    text = _NUM_SEP.sub("", (text or "").replace("\u2212", "-"))
-    return re.findall(r"\d+(?:\.\d+)?", text)
+    return re.findall(r"\d+(?:\.\d+)?", _NUM_SEP.sub("", _clean(text)))
 
 
 def _label(doc):
@@ -160,6 +166,7 @@ class QueryEngine:
         self.brief_llm = brief_llm
         self.model = getattr(llm, "model_name", None)
         self.brief_model = getattr(brief_llm, "model_name", None)
+        self.truncated = False
 
     # ---------- models ----------
 
@@ -206,6 +213,10 @@ class QueryEngine:
         text = getattr(reply, "content", str(reply)) or ""
         if not text.strip():
             raise RuntimeError("The model returned an empty answer (it may have run out of tokens). Try again.")
+        meta = getattr(reply, "response_metadata", None) or {}
+        if meta.get("finish_reason") == "length":
+            text = text.rstrip() + "\n\n> ⚠️ *This part was cut off because the model ran out of output tokens.*"
+            self.truncated = True
         return text
 
     # ---------- checks ----------
@@ -237,11 +248,14 @@ class QueryEngine:
             cells = [c.strip() for c in line.strip("|").split("|")]
             lowered = [c.lower() for c in cells]
             if "value" in lowered and "evidence" in lowered:
-                header = (lowered.index("value"), lowered.index("evidence"))
+                header = (lowered.index("value"), lowered.index("evidence"), len(cells))
                 continue
             if header is None or set(line) <= set("|-: "):
                 continue
-            vi, ei = header
+            vi, ei, width = header
+            if len(cells) > width:                      # a quoted table row added extra "|" cells
+                extra = len(cells) - width
+                cells = cells[:ei] + ["|".join(cells[ei:ei + extra + 1])] + cells[ei + extra + 1:]
             if max(vi, ei) >= len(cells):
                 continue
             value, evidence = cells[vi], cells[ei]
@@ -305,8 +319,9 @@ class QueryEngine:
         """coverage: "full" reads every section (slower); "quick" uses the key passages only."""
         if self.llm is None and groq_api_key:
             self.initialize_llm(groq_api_key)
-        template = BRIEF_TYPES.get(doc_type, BRIEF_TYPES["Report or business document"])
-        instructions = template.format(facts=FACTS_TABLE, focus=REPORT_FOCUS.get(focus, ""))
+        kind, parts = BRIEF_TYPES.get(doc_type, BRIEF_TYPES["Report or business document"])
+        focus_text = REPORT_FOCUS.get(focus, "") if doc_type == "Report or business document" else ""
+        self.truncated = False
         total = self.total_chars()
 
         if self.units and total <= QUICK_BRIEF_CHARS:
@@ -346,7 +361,16 @@ class QueryEngine:
             mode = "key passages only (%d of %d characters)" % (sum(len(d.page_content) for d in docs), total)
             source_text = "Passages:\n\n" + _context(docs)
 
-        brief = self._ask(SYSTEM_RULES, "%s\n\n%s" % (source_text, instructions), brief=True)
+        written = []
+        for i, part in enumerate(parts, 1):
+            if progress and len(parts) > 1:
+                progress(0.9 + 0.05 * (i - 1), 1.0, "Writing the brief (part %d of %d)" % (i, len(parts)))
+            ask = ("Write part %d of %d of %s in Markdown. Write ONLY these sections, with exactly these headings%s:"
+                   "\n\n%s\n\n%s") % (i, len(parts), kind, "" if i == 1 else " (earlier sections are already "
+                                       "written; do not repeat them)", part.format(facts=FACTS_TABLE), focus_text)
+            written.append(self._ask(SYSTEM_RULES, "%s\n\n%s" % (source_text, ask), brief=True).strip())
+        brief = "\n\n".join(written)
         return {"answer": brief, "sources": self._sources(docs[:40]), "coverage": mode,
                 "covers_whole_document": not mode.startswith("key"), "model": self.brief_model or self.model,
-                "doc_type": doc_type, "quote_check": self.check_quotes(brief), "fact_check": self.check_facts(brief)}
+                "doc_type": doc_type, "truncated": self.truncated,
+                "quote_check": self.check_quotes(brief), "fact_check": self.check_facts(brief)}

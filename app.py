@@ -221,6 +221,9 @@ with tab_brief:
     brief = st.session_state.brief
     if brief:
         st.caption("Read: %s · Model: %s" % (brief.get("coverage", "?"), brief.get("model", "?")))
+        if brief.get("truncated"):
+            st.warning("Part of this brief was cut off because the model ran out of output tokens. "
+                       "Generate it again, or try 'Key passages' for a shorter input.")
         if not brief.get("covers_whole_document"):
             st.info("This brief is based on selected passages, not the whole document. "
                     "Choose 'Whole document' for full coverage.")
