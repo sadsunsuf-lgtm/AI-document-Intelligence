@@ -5,7 +5,7 @@ from datetime import datetime
 import streamlit as st
 
 from document_processor import DocumentProcessor, SUPPORTED
-from query_engine import BRIEF_FOCUS, QueryEngine
+from query_engine import BRIEF_TYPES, NOTES_BATCH_CHARS, QUICK_BRIEF_CHARS, REPORT_FOCUS, QueryEngine
 from vector_store import VectorStoreManager, load_embeddings
 
 # --- 1. PAGE CONFIG ---
@@ -45,6 +45,32 @@ def quote_badge(check):
         n = check["total"]
         st.caption("✅ Quote check: %s found word for word in your documents."
                    % ("the quote was" if n == 1 else "all %d quotes were" % n))
+
+
+def fact_badge(check):
+    if not check or not check.get("total"):
+        return
+    if check["problems"]:
+        st.warning("Number check: %d of %d facts have a value that is not in their own evidence quote. "
+                   "Check these against the source: %s" % (
+                       len(check["problems"]), check["total"],
+                       "; ".join("%s (%s)" % (f, v) for f, v, _ in check["problems"])))
+    else:
+        st.caption("✅ Number check: every value in the facts table appears in its evidence quote.")
+
+
+def check_lines(res):
+    """Plain-text check results for the downloaded file."""
+    q, f = res.get("quote_check") or {}, res.get("fact_check") or {}
+    lines = []
+    if q.get("total"):
+        lines.append("- Quote check: %d of %d quotes found word for word in the documents." % (q["found"], q["total"]))
+        lines += ['  - NOT FOUND: "%s"' % m for m in q["missing"]]
+    if f.get("total"):
+        lines.append("- Number check: %d of %d facts have values that appear in their evidence quote."
+                     % (f["total"] - len(f["problems"]), f["total"]))
+        lines += ["  - CHECK: %s (%s): %s" % p for p in f["problems"]]
+    return "\n".join(lines) or "- No quotes or fact tables to check."
 
 
 def show_sources(sources):
@@ -90,7 +116,8 @@ with st.sidebar:
             with st.spinner("Building search index..."):
                 store = VectorStoreManager(embeddings=get_embeddings()).create_vector_store(result.chunks)
                 engine = QueryEngine(store, units=result.units)
-                engine.initialize_llm(api_key, model=secret("GROQ_MODEL") or None)
+                engine.initialize_llm(api_key, model=secret("GROQ_MODEL") or None,
+                                      brief_model=secret("GROQ_BRIEF_MODEL") or None)
             st.session_state.query_engine = engine
             st.session_state.messages, st.session_state.brief = [], None
             st.session_state.doc_info = {
@@ -119,6 +146,7 @@ with tab_chat:
             st.markdown(m["content"])
             if m["role"] == "assistant":
                 quote_badge(m.get("quote_check"))
+                fact_badge(m.get("fact_check"))
                 show_sources(m.get("sources"))
 
     if prompt := st.chat_input("Ask a question about your documents..."):
@@ -140,46 +168,74 @@ with tab_chat:
                 if res:
                     st.markdown(res["answer"])
                     quote_badge(res["quote_check"])
+                    fact_badge(res["fact_check"])
                     show_sources(res["sources"])
                     st.session_state.messages.append({"role": "assistant", "content": res["answer"],
-                                                      "sources": res["sources"], "quote_check": res["quote_check"]})
+                                                      "sources": res["sources"], "quote_check": res["quote_check"],
+                                                      "fact_check": res["fact_check"]})
 
     if st.session_state.messages:
         transcript = "# DocIntel Q&A - %s\n\n" % datetime.now().strftime("%Y-%m-%d")
         for m in st.session_state.messages:
-            transcript += ("## Q: %s\n\n" % m["content"]) if m["role"] == "user" else (m["content"] + "\n\n")
+            if m["role"] == "user":
+                transcript += "## Q: %s\n\n" % m["content"]
+            else:
+                transcript += m["content"] + "\n\n**Checks:**\n" + check_lines(m) + "\n\n"
         st.download_button("📥 Download Q&A (Markdown)", transcript,
                            file_name="DocIntel_QA_%s.md" % datetime.now().strftime("%H%M%S"), mime="text/markdown")
 
 with tab_brief:
-    st.header("One-click executive brief")
-    st.write("Summary, key facts and numbers, risks, gaps and contradictions, action items and open questions, "
-             "each with its source.")
-    focus = st.selectbox("Focus", list(BRIEF_FOCUS.keys()))
+    st.header("One-click brief")
+    engine = st.session_state.query_engine
+    c1, c2 = st.columns(2)
+    doc_type = c1.selectbox("Document type", list(BRIEF_TYPES.keys()))
+    focus = c2.selectbox("Focus", list(REPORT_FOCUS.keys()),
+                         disabled=doc_type != "Report or business document")
+    coverage = "full"
+    if engine and engine.total_chars() > QUICK_BRIEF_CHARS:
+        sections = -(-engine.total_chars() // NOTES_BATCH_CHARS)
+        choice = st.radio("Coverage", ["Whole document (about %d sections, slower)" % sections,
+                                       "Key passages only (fast, may miss things)"])
+        coverage = "full" if choice.startswith("Whole") else "quick"
+    st.caption("Report: summary, key facts, risks, contradictions and gaps, actions, open questions. "
+               "Research paper: summary, claims, method, results, stated limitations and further work.")
+
     if st.button("🔍 Generate brief"):
-        engine = st.session_state.query_engine
         if not engine:
             st.error("Process a document first!")
         else:
-            with st.spinner("Writing the brief..."):
-                try:
-                    st.session_state.brief = engine.executive_brief(focus)
-                    st.session_state.brief["focus"] = focus
-                except Exception as exc:
-                    st.error("Brief failed: %s" % exc)
+            bar = st.progress(0.0, text="Starting...")
+
+            def progress(done, total, text):
+                bar.progress(min(done / max(total, 1), 1.0), text=text)
+
+            try:
+                result = engine.executive_brief(focus, doc_type=doc_type, coverage=coverage, progress=progress)
+                result["focus"] = focus if doc_type == "Report or business document" else None
+                st.session_state.brief = result
+                bar.progress(1.0, text="Done")
+            except Exception as exc:
+                bar.empty()
+                st.error("Brief failed: %s" % exc)
 
     brief = st.session_state.brief
     if brief:
+        st.caption("Read: %s · Model: %s" % (brief.get("coverage", "?"), brief.get("model", "?")))
         if not brief.get("covers_whole_document"):
-            st.info("These documents are long, so the brief is based on the passages most relevant to each "
-                    "section. Ask follow-up questions in the chat tab for anything else.")
+            st.info("This brief is based on selected passages, not the whole document. "
+                    "Choose 'Whole document' for full coverage.")
         st.markdown(brief["answer"])
         quote_badge(brief["quote_check"])
+        fact_badge(brief.get("fact_check"))
         show_sources(brief["sources"])
         files = ", ".join((st.session_state.doc_info or {}).get("files", []))
-        report = "# Executive brief (%s focus)\n\n**Documents:** %s  \n**Date:** %s\n\n%s\n\n---\n%s\n" % (
-            brief.get("focus", "General"), files, datetime.now().strftime("%Y-%m-%d"), brief["answer"],
-            "*Generated by DocIntel Pro. Quotes were checked against the source documents; "
-            "verify important figures before acting on them.*")
+        kind = brief.get("doc_type", "Report or business document")
+        title = "Research paper brief" if kind == "Research paper" else "Executive brief (%s focus)" % brief.get("focus")
+        report = ("# %s\n\n**Documents:** %s  \n**Date:** %s  \n**Read:** %s  \n**Model:** %s\n\n%s\n\n---\n"
+                  "## Checks\n%s\n\n*Generated by DocIntel Pro. The checks confirm that quotes exist and that values "
+                  "appear in their quotes; they cannot confirm that a value is labelled correctly. Verify important "
+                  "figures in the source before acting on them.*\n") % (
+            title, files, datetime.now().strftime("%Y-%m-%d"), brief.get("coverage", "?"), brief.get("model", "?"),
+            brief["answer"], check_lines(brief))
         st.download_button("📥 Download brief (Markdown)", report,
                            file_name="DocIntel_Brief_%s.md" % datetime.now().strftime("%H%M%S"), mime="text/markdown")

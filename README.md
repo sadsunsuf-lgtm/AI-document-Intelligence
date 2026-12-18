@@ -16,8 +16,12 @@
 - **📚 Several files at once.** PDF, Word (.docx, and .doc when LibreOffice is installed), TXT and Markdown.
 - **⚠️ Scanned-page detection.** PDF pages with no text layer are listed, so you know which pages need OCR.
 - **💬 Follow-up questions.** Recent conversation is used to understand follow-ups like "and the notice period?".
-- **📊 One-click executive brief.** Summary, key facts and numbers, risks with severity, gaps and contradictions, action items (owner and deadline only when stated) and open questions. Choose a focus: General, Risk review, Technical audit, Action plan or Data extraction. Short documents are read in full; long ones use the most relevant passages for each section.
-- **📥 Markdown export** of the brief and the Q&A transcript.
+- **📊 One-click brief, two types.**
+  - *Report or business document:* summary, key facts and numbers, risks with severity, contradictions and gaps, action items (only those stated) and open questions, with a focus option (General, Risk review, Technical audit, Action plan, Data extraction).
+  - *Research paper:* summary, main claims, method, key results, limitations and further work as stated by the authors, and open questions.
+- **📖 Whole-document reading.** Long documents are read section by section into cited notes, which are then combined, so the brief covers every page. A faster "key passages" option is available.
+- **🔢 Number check.** Every value in a facts table must come with an exact quote (for tables, the whole row with its label). The app flags any value that doesn't appear in its own quote, and the quote check confirms the quote exists.
+- **📥 Markdown export** of the brief and the Q&A transcript, including what was read, which model wrote it, and the results of the checks.
 - **🧱 Prompt-injection guard.** Instructions hidden inside documents are treated as data, not commands.
 - **🔌 REST API** (FastAPI) with the same features.
 
@@ -25,7 +29,7 @@
 
 - **Frontend:** Streamlit
 - **Orchestration:** LangChain 1.x (`langchain-core`, `langchain-text-splitters`, `langchain-groq`)
-- **LLM:** Groq **openai/gpt-oss-20b** by default (temperature 0.1); change it with `GROQ_MODEL`
+- **LLM:** Groq **openai/gpt-oss-20b** for chat and **openai/gpt-oss-120b** for briefs (temperature 0.1); change them with `GROQ_MODEL` and `GROQ_BRIEF_MODEL`
 - **Vector search:** FAISS
 - **Embeddings:** HuggingFace `all-MiniLM-L6-v2` (sentence-transformers)
 - **Parsing:** pypdf (per page), python-docx (per paragraph and table row)
@@ -48,6 +52,7 @@ Groq retires models from time to time. If you see a "model not found" error, pic
 
 ```toml
 GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_BRIEF_MODEL = "openai/gpt-oss-120b"
 ```
 
 ```bash
@@ -82,7 +87,8 @@ Interactive docs at `http://localhost:8000/docs`.
 ## ⚠️ Limits
 
 - No OCR: scanned pages are detected and listed, not read.
-- Briefs of long documents are built from the most relevant passages (about 14,000 characters, to stay within Groq free-tier limits), not every page.
+- On Groq's free plan (8K tokens per minute, 200K per day), a whole-document brief of a 30-page paper takes several minutes and uses a good share of the daily tokens. "Key passages" is fast but may miss things.
+- The checks confirm that quotes exist and that each value appears in its quote. They cannot confirm that a value is labelled correctly, so the quote is shown for you to judge. PDF tables lose their layout when converted to text, so check table values against the PDF.
 - Answers are only as good as retrieval: if something isn't found, try rephrasing.
 - This tool reports what documents say. It is not legal, financial or medical advice.
 

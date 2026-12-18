@@ -36,6 +36,8 @@ class QueryRequest(BaseModel):
 
 class BriefRequest(BaseModel):
     focus: str = "General"
+    doc_type: str = "Report or business document"
+    coverage: str = "full"
 
 
 @app.get("/health")
@@ -63,7 +65,7 @@ async def process_documents(files: List[UploadFile] = File(...)):
         raise HTTPException(400, {"error": "No readable text", "failures": result.failures, "no_text": result.no_text})
     store = vectors().create_vector_store(result.chunks)
     engine = QueryEngine(store, units=result.units)
-    engine.initialize_llm(api_key)
+    engine.initialize_llm(api_key, model=os.environ.get("GROQ_MODEL"), brief_model=os.environ.get("GROQ_BRIEF_MODEL"))
     state["engine"], state["files"] = engine, sorted({d.metadata["source"] for d in result.units})
     return {"files": state["files"], "chunks": len(result.chunks),
             "no_text": result.no_text, "failures": result.failures}
@@ -84,7 +86,7 @@ async def brief(req: BriefRequest):
     if not state["engine"]:
         raise HTTPException(400, "Process documents first")
     try:
-        return state["engine"].executive_brief(req.focus)
+        return state["engine"].executive_brief(req.focus, doc_type=req.doc_type, coverage=req.coverage)
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
