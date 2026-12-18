@@ -1,51 +1,39 @@
 from langchain_community.vectorstores import FAISS
-from langchain_huggingface import HuggingFaceEmbeddings # Updated path
-import os
+from langchain_huggingface import HuggingFaceEmbeddings
+
+DEFAULT_EMBEDDINGS = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def load_embeddings(model_name=DEFAULT_EMBEDDINGS):
+    return HuggingFaceEmbeddings(
+        model_name=model_name,
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True},
+    )
+
 
 class VectorStoreManager:
-    def __init__(self, model_name="sentence-transformers/all-MiniLM-L6-v2"):
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name=model_name,
-            model_kwargs={'device': 'cpu'},
-            encode_kwargs={'normalize_embeddings': True}
-        )
+    def __init__(self, model_name=DEFAULT_EMBEDDINGS, embeddings=None):
+        self.embeddings = embeddings or load_embeddings(model_name)
         self.vector_store = None
-    
+
     def create_vector_store(self, documents):
-        """Create FAISS vector store from documents"""
+        """Create a FAISS index from chunks (each keeps its source/loc metadata)."""
         if not documents:
-            raise ValueError("No documents provided for vector store creation")
-        
-        try:
-            self.vector_store = FAISS.from_documents(
-                documents=documents,
-                embedding=self.embeddings
-            )
-            print(f"✅ Vector store created with {len(documents)} documents")
-            return self.vector_store
-        except Exception as e:
-            raise Exception(f"Vector store creation failed: {str(e)}")
-    
-    def get_retriever(self, search_kwargs=None):
-        """Get retriever from vector store"""
+            raise ValueError("No readable text found in the uploaded documents")
+        self.vector_store = FAISS.from_documents(documents=documents, embedding=self.embeddings)
+        return self.vector_store
+
+    def get_retriever(self, k=6):
         if not self.vector_store:
             raise ValueError("Vector store not initialized")
-        
-        default_kwargs = {"k": 4}
-        if search_kwargs:
-            default_kwargs.update(search_kwargs)
-            
-        return self.vector_store.as_retriever(search_kwargs=default_kwargs)
-    
+        return self.vector_store.as_retriever(search_kwargs={"k": k})
+
     def save_vector_store(self, path):
-        """Save vector store to disk"""
         if self.vector_store:
             self.vector_store.save_local(path)
-    
+
     def load_vector_store(self, path):
-        """Load vector store from disk"""
-        self.vector_store = FAISS.load_local(
-            path, 
-            self.embeddings, 
-            allow_dangerous_deserialization=True
-        )
+        # Only load indexes you created yourself: FAISS indexes are pickled.
+        self.vector_store = FAISS.load_local(path, self.embeddings, allow_dangerous_deserialization=True)
+        return self.vector_store

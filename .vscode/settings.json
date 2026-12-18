@@ -1,5 +1,0 @@
-{
-    "files.exclude": {
-        "**/ai_env": true
-    }
-}
