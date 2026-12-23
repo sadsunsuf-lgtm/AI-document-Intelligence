@@ -2,7 +2,7 @@
 
 The model only sees passages labelled with their file and location and is told
 to answer from them alone. Afterwards every quote is checked against the source
-text, and every number in the key-facts table is checked against its own quote.
+text and its cited page, and every number in the key-facts table is checked against its own quote.
 
 Long documents are briefed in full: each section is turned into cited notes
 first, then the notes are combined into the brief.
@@ -119,6 +119,10 @@ _SUPERSCRIPTS = str.maketrans("\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\
                               "0123456789-+")
 
 
+class EngineError(RuntimeError):
+    """Something the user can act on. The message is safe to show."""
+
+
 def _clean(text):
     """Remove formatting that PDF/Markdown conversion adds: HTML tags, markdown emphasis,
     superscript digits, spaced-out decimals ("0 . 4812") and unusual dashes."""
@@ -140,6 +144,18 @@ def _numbers(text):
 
 def _label(doc):
     return "[%s %s]" % (doc.metadata.get("source", "document"), doc.metadata.get("loc", ""))
+
+
+def _norm_label(label):
+    return re.sub(r"[\s\[\]]+", "", label).lower()
+
+
+def _is_place(citation, places, files):
+    """True for a citation of one place, such as [report.pdf p. 3], also if that page does not exist."""
+    key = _norm_label(citation)
+    return key in places or any(
+        key.startswith(name) and re.fullmatch(r"p\.\d+|para\d+|table\d+row\d+|lines\d+-\d+", key[len(name):])
+        for name in files)
 
 
 def _context(docs):
@@ -189,7 +205,7 @@ class QueryEngine:
         llm = (self.brief_llm or self.llm) if brief else self.llm
         name = (self.brief_model or self.model) if brief else self.model
         if llm is None:
-            raise RuntimeError("Groq API key required: call initialize_llm first")
+            raise EngineError("Groq API key required: call initialize_llm first")
         call = llm
         if notes and hasattr(llm, "bind"):
             extra = {"reasoning_effort": "low"} if str(name).startswith("openai/gpt-oss") else {}
@@ -203,16 +219,18 @@ class QueryEngine:
                 self.brief_llm, self.brief_model = self.llm, self.model     # fall back to the chat model
                 return self._ask(system, prompt, brief=True, notes=notes)
             if "model_not_found" in msg or "decommissioned" in msg:
-                raise RuntimeError(
+                raise EngineError(
                     "Groq no longer offers the model '%s'. Pick a current one at console.groq.com/docs/models "
                     "and set GROQ_MODEL (and GROQ_BRIEF_MODEL) in your Streamlit secrets." % name) from exc
             if "rate_limit" in msg or "429" in msg:
-                raise RuntimeError("Groq's rate limit was reached for '%s'. Wait a minute and try again, or use "
-                                   "'Key passages' coverage for a lighter brief." % name) from exc
+                raise EngineError("Groq's rate limit was reached for '%s'. Wait a minute and try again, or use "
+                                  "'Key passages' coverage for a lighter brief." % name) from exc
+            if getattr(exc, "status_code", None) == 401:
+                raise EngineError("The Groq API key was not accepted.") from exc
             raise
         text = getattr(reply, "content", str(reply)) or ""
         if not text.strip():
-            raise RuntimeError("The model returned an empty answer (it may have run out of tokens). Try again.")
+            raise EngineError("The model returned an empty answer (it may have run out of tokens). Try again.")
         meta = getattr(reply, "response_metadata", None) or {}
         if meta.get("finish_reason") == "length":
             text = text.rstrip() + "\n\n> ⚠️ *This part was cut off because the model ran out of output tokens.*"
@@ -222,16 +240,42 @@ class QueryEngine:
     # ---------- checks ----------
 
     def check_quotes(self, answer, docs=None):
-        """{"total", "found", "missing": [quotes not found word for word in the documents]}."""
+        """Checks every quote in an answer.
+
+        Returns {"total", "found", "missing": [quotes that are not in the documents word for word],
+        "misplaced": [(quote, cited place, real places)]}.
+        """
         pool = self.units or docs or []
-        haystack = " ".join(_norm(d.page_content) for d in pool)
-        quotes = list(dict.fromkeys(re.findall(r'["\u201c]([^"\u201c\u201d\n]{6,})["\u201d]', answer or "")))
-        missing = []
-        for q in quotes:
-            pieces = [_norm(p) for p in re.split(r"\.\.\.|\u2026", q) if _norm(p)]
-            if pieces and not all(p in haystack for p in pieces):
-                missing.append(q)
-        return {"total": len(quotes), "found": len(quotes) - len(missing), "missing": missing}
+        places = {}                                  # normalised label -> (label, text of that page or paragraph)
+        for d in pool:
+            label = _label(d)
+            key = _norm_label(label)
+            places[key] = (label, places.get(key, ("", ""))[1] + _norm(d.page_content))
+        haystack = " ".join(text for _, text in places.values())
+        files = {_norm_label(d.metadata.get("source", "")) for d in pool}
+
+        total, missing, misplaced = [], [], []
+        quotes = list(re.finditer(r'["\u201c]([^"\u201c\u201d\n]{6,})["\u201d]', answer or ""))
+        for number, match in enumerate(quotes):
+            quote = match.group(1)
+            pieces = [_norm(p) for p in re.split(r"\.\.\.|\u2026", quote) if _norm(p)]
+            if quote not in total:
+                total.append(quote)
+                if not all(p in haystack for p in pieces):
+                    missing.append(quote)
+            if quote in missing or not pieces:
+                continue
+            # The citation belongs to the quote if it follows on the same line, before the next quote
+            end = quotes[number + 1].start() if number + 1 < len(quotes) else len(answer)
+            after = answer[match.end():end].split("\n")[0]
+            cited = [c for c in re.findall(r"\[[^\[\]]+\]", after) if _is_place(c, places, files)]
+            if not cited:
+                continue
+            text = " ".join(places.get(_norm_label(c), ("", ""))[1] for c in cited)
+            if not all(p in text for p in pieces):
+                real = [label for label, content in places.values() if all(p in content for p in pieces)]
+                misplaced.append((quote, " ".join(cited), " ".join(real[:3]) or "several places"))
+        return {"total": len(total), "found": len(total) - len(missing), "missing": missing, "misplaced": misplaced}
 
     @staticmethod
     def check_facts(text):

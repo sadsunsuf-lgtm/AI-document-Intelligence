@@ -1,12 +1,16 @@
 import os
-import tempfile
 from datetime import datetime
 
 import streamlit as st
 
 from document_processor import DocumentProcessor, SUPPORTED
-from query_engine import BRIEF_TYPES, NOTES_BATCH_CHARS, QUICK_BRIEF_CHARS, REPORT_FOCUS, QueryEngine
+from limits import DailyLimit, get_limit
+from query_engine import BRIEF_TYPES, NOTES_BATCH_CHARS, QUICK_BRIEF_CHARS, REPORT_FOCUS, EngineError, QueryEngine
 from vector_store import VectorStoreManager, load_embeddings
+
+MAX_FILES = 10
+MAX_CHARS = 1_500_000        # about 600 pages, more would be slow on a small server
+MAX_SHARED_SECTIONS = 6      # longest whole-document brief that visitors can make with the owner's key
 
 # --- 1. PAGE CONFIG ---
 st.set_page_config(page_title="DocIntel Pro | Cited Document Intelligence", layout="wide", page_icon="📄")
@@ -16,7 +20,7 @@ st.markdown("""
     .main { background-color: #f8f9fa; }
     .stButton>button {
         width: 100%; border-radius: 10px; height: 3em;
-        background-color: #4A90E2; color: white; font-weight: bold; border: none;
+        background-color: #4A90E2 !important; color: white !important; font-weight: bold; border: none;
     }
     .stDownloadButton>button { background-color: #28a745 !important; color: white !important; }
     </style>
@@ -35,9 +39,50 @@ def secret(name):
         return os.environ.get(name, "")
 
 
+@st.cache_resource
+def daily_limit():
+    return DailyLimit()
+
+
+def take_turn(kind):
+    """Counts a question or a brief. Returns a message if a limit is reached. Visitors with their own key have none."""
+    if st.session_state.own_key:
+        return None
+    used = st.session_state.used.get(kind, 0)
+    if used >= get_limit(kind + "_PER_VISIT"):
+        reached = "You have reached the limit for this visit."
+    elif not daily_limit().take(kind + "_PER_DAY"):
+        reached = "The limit for today is reached."
+    else:
+        st.session_state.used[kind] = used + 1
+        return None
+    return reached + " To go on, add your own Groq API key in the Control Panel."
+
+
+def connect(engine, key):
+    """Gives the engine the key that is active now."""
+    if st.session_state.engine_key != key:
+        engine.initialize_llm(key, model=secret("GROQ_MODEL") or None, brief_model=secret("GROQ_BRIEF_MODEL") or None)
+        st.session_state.engine_key = key
+
+
+def explain(exc):
+    if isinstance(exc, EngineError):
+        return str(exc)
+    print("Unexpected error: %s: %s" % (exc.__class__.__name__, exc))
+    return "Something went wrong. Please try again."
+
+
+def show_text(text):
+    """Dollar signs would start a formula, and an image could send data to another website."""
+    st.markdown(text.replace("$", "\\$").replace("![", "!\\["))
+
+
 def quote_badge(check):
     if not check or not check.get("total"):
         return
+    for quote, cited, real in check.get("misplaced", []):
+        st.warning('Page check: "%s" is not at %s. It is at %s.' % (quote, cited, real))
     if check["missing"]:
         st.warning("Quote check: %d of %d quotes found in your documents. Not found: %s"
                    % (check["found"], check["total"], "; ".join('"%s"' % q for q in check["missing"])))
@@ -66,6 +111,7 @@ def check_lines(res):
     if q.get("total"):
         lines.append("- Quote check: %d of %d quotes found word for word in the documents." % (q["found"], q["total"]))
         lines += ['  - NOT FOUND: "%s"' % m for m in q["missing"]]
+        lines += ['  - WRONG PLACE: "%s" is not at %s but at %s' % m for m in q["misplaced"]]
     if f.get("total"):
         lines.append("- Number check: %d of %d facts have values that appear in their evidence quote."
                      % (f["total"] - len(f["problems"]), f["total"]))
@@ -79,46 +125,57 @@ def show_sources(sources):
     with st.expander("📎 Sources (%d passages)" % len(sources)):
         for s in sources:
             st.markdown("**[%s %s]**" % (s["file"], s["loc"]))
-            st.caption(s["content"])
+            st.text(s["content"])
 
 
 # --- 2. STATE ---
-for key, default in {"messages": [], "query_engine": None, "brief": None, "doc_info": None}.items():
+for key, default in {"messages": [], "query_engine": None, "brief": None, "doc_info": None,
+                     "used": {}, "own_key": False, "engine_key": None}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
 # --- 3. SIDEBAR ---
 with st.sidebar:
     st.title("📄 Control Panel")
-    api_key = st.text_input("Groq API Key", value=secret("GROQ_API_KEY"), type="password",
-                            help="Set GROQ_API_KEY in Streamlit secrets so you don't have to paste it.")
+    # The owner's key stays on the server. It must never be the value of an input box,
+    # because the browser of every visitor would receive it.
+    owner_key = secret("GROQ_API_KEY")
+    if owner_key:
+        with st.expander("Use your own Groq key (no limits)"):
+            own_key = st.text_input("Groq API Key", type="password", help="Get one at console.groq.com/keys").strip()
+    else:
+        own_key = st.text_input("Groq API Key", type="password", help="Get one at console.groq.com/keys").strip()
+        if not own_key:
+            st.info("Add a Groq API key to start.")
+    api_key = own_key or owner_key
+    st.session_state.own_key = bool(own_key)
     st.divider()
     uploads = st.file_uploader("Upload documents", type=[e.lstrip(".") for e in SUPPORTED],
                                accept_multiple_files=True,
                                help="PDF, Word (.docx/.doc), TXT or Markdown. Several files at once.")
+    st.caption("Parts of your documents are sent to Groq, so don't upload private files.")
 
     if uploads and api_key and st.button("⚡ Process & Analyze"):
-        with st.spinner("Reading documents..."):
-            tmp_dir = tempfile.mkdtemp()
-            paths, names = [], []
-            for up in uploads:
-                path = os.path.join(tmp_dir, os.path.basename(up.name))
-                with open(path, "wb") as fh:
-                    fh.write(up.getvalue())
-                paths.append(path)
-                names.append(up.name)
-            result = DocumentProcessor().process_documents(paths, display_names=names)
-            for p in paths:
-                os.remove(p)
-        if not result.chunks:
-            st.error("No readable text found. Scanned PDFs need OCR before they can be analysed.")
+        result = None
+        if len(uploads) > MAX_FILES:
+            st.error("Please upload at most %d files at once." % MAX_FILES)
         else:
+            with st.spinner("Reading documents..."):
+                result = DocumentProcessor().process_uploads([(up.name, up.getvalue()) for up in uploads])
+        if result and not result.chunks:
+            for name, err in result.failures.items():
+                st.error("%s could not be read: %s" % (name, err))
+            if result.no_text:
+                st.error("No readable text found. Scanned PDFs need OCR before they can be analysed.")
+            elif not result.failures:
+                st.error("The files are empty.")
+        elif result and sum(len(d.page_content) for d in result.units) > MAX_CHARS:
+            st.error("These documents are too long together (about 600 pages is the limit). Upload fewer at once.")
+        elif result:
             with st.spinner("Building search index..."):
                 store = VectorStoreManager(embeddings=get_embeddings()).create_vector_store(result.chunks)
-                engine = QueryEngine(store, units=result.units)
-                engine.initialize_llm(api_key, model=secret("GROQ_MODEL") or None,
-                                      brief_model=secret("GROQ_BRIEF_MODEL") or None)
-            st.session_state.query_engine = engine
+            st.session_state.query_engine = QueryEngine(store, units=result.units)
+            st.session_state.engine_key = None
             st.session_state.messages, st.session_state.brief = [], None
             st.session_state.doc_info = {
                 "files": sorted({d.metadata["source"] for d in result.units}),
@@ -131,7 +188,7 @@ with st.sidebar:
         st.divider()
         st.markdown("**Loaded:** " + ", ".join(info["files"]))
         for name, pages in info["no_text"].items():
-            st.warning("%s: no text on %s (scanned or blank). Run OCR to include them." % (name, ", ".join(pages)))
+            st.warning("%s: little or no text on %s (scanned or blank). Scanned pages need OCR." % (name, ", ".join(pages)))
         for name, err in info["failures"].items():
             st.error("%s could not be read: %s" % (name, err))
 
@@ -143,30 +200,36 @@ tab_chat, tab_brief = st.tabs(["💬 Ask your documents", "📊 Executive brief"
 with tab_chat:
     for m in st.session_state.messages:
         with st.chat_message(m["role"]):
-            st.markdown(m["content"])
+            show_text(m["content"])
             if m["role"] == "assistant":
                 quote_badge(m.get("quote_check"))
                 fact_badge(m.get("fact_check"))
                 show_sources(m.get("sources"))
 
-    if prompt := st.chat_input("Ask a question about your documents..."):
+    if prompt := st.chat_input("Ask a question about your documents...", max_chars=1000):
         engine = st.session_state.query_engine
         if not engine:
             st.error("Upload and process a document first.")
+        elif not api_key:
+            st.error("Add a Groq API key in the Control Panel first.")
+        elif limit := take_turn("QUESTIONS"):
+            st.warning(limit)
         else:
             history = [{"role": m["role"], "content": m["content"]} for m in st.session_state.messages]
             st.session_state.messages.append({"role": "user", "content": prompt})
             with st.chat_message("user"):
-                st.markdown(prompt)
+                show_text(prompt)
             with st.chat_message("assistant"):
                 with st.spinner("Searching your documents..."):
                     try:
+                        connect(engine, api_key)
                         res = engine.query(prompt, history=history)
                     except Exception as exc:
-                        st.error("Query failed: %s" % exc)
+                        st.error(explain(exc))
+                        st.session_state.messages.pop()
                         res = None
                 if res:
-                    st.markdown(res["answer"])
+                    show_text(res["answer"])
                     quote_badge(res["quote_check"])
                     fact_badge(res["fact_check"])
                     show_sources(res["sources"])
@@ -194,15 +257,24 @@ with tab_brief:
     coverage = "full"
     if engine and engine.total_chars() > QUICK_BRIEF_CHARS:
         sections = -(-engine.total_chars() // NOTES_BATCH_CHARS)
-        choice = st.radio("Coverage", ["Whole document (about %d sections, slower)" % sections,
-                                       "Key passages only (fast, may miss things)"])
-        coverage = "full" if choice.startswith("Whole") else "quick"
+        if sections > MAX_SHARED_SECTIONS and not st.session_state.own_key:
+            coverage = "quick"
+            st.info("This document is long, so the brief uses its key passages only. "
+                    "Add your own Groq API key in the Control Panel to read the whole document.")
+        else:
+            choice = st.radio("Coverage", ["Whole document (about %d sections, slower)" % sections,
+                                           "Key passages only (fast, may miss things)"])
+            coverage = "full" if choice.startswith("Whole") else "quick"
     st.caption("Report: summary, key facts, risks, contradictions and gaps, actions, open questions. "
                "Research paper: summary, claims, method, results, stated limitations and further work.")
 
     if st.button("🔍 Generate brief"):
         if not engine:
             st.error("Process a document first!")
+        elif not api_key:
+            st.error("Add a Groq API key in the Control Panel first.")
+        elif limit := take_turn("BRIEFS"):
+            st.warning(limit)
         else:
             bar = st.progress(0.0, text="Starting...")
 
@@ -210,13 +282,14 @@ with tab_brief:
                 bar.progress(min(done / max(total, 1), 1.0), text=text)
 
             try:
+                connect(engine, api_key)
                 result = engine.executive_brief(focus, doc_type=doc_type, coverage=coverage, progress=progress)
                 result["focus"] = focus if doc_type == "Report or business document" else None
                 st.session_state.brief = result
                 bar.progress(1.0, text="Done")
             except Exception as exc:
                 bar.empty()
-                st.error("Brief failed: %s" % exc)
+                st.error(explain(exc))
 
     brief = st.session_state.brief
     if brief:
@@ -227,7 +300,7 @@ with tab_brief:
         if not brief.get("covers_whole_document"):
             st.info("This brief is based on selected passages, not the whole document. "
                     "Choose 'Whole document' for full coverage.")
-        st.markdown(brief["answer"])
+        show_text(brief["answer"])
         quote_badge(brief["quote_check"])
         fact_badge(brief.get("fact_check"))
         show_sources(brief["sources"])

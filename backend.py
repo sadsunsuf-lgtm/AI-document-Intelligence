@@ -1,96 +1,132 @@
 """Optional REST API for DocIntel: upload documents, ask questions, get a brief.
 
-Run:  GROQ_API_KEY=... uvicorn backend:app --port 8000
-"""
-import os
-import tempfile
-from typing import List, Optional
+Run:  uvicorn backend:app --port 8000   (needs GROQ_API_KEY and API_PASSWORD in the environment)
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+Each upload gets its own session_id. Without it, nobody can ask about those documents.
+"""
+import hmac
+import os
+import threading
+import uuid
+from collections import OrderedDict
+from contextlib import asynccontextmanager
+from functools import lru_cache
+from typing import List, Literal
+
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field
 
 from document_processor import DocumentProcessor
-from query_engine import QueryEngine
-from vector_store import VectorStoreManager
+from query_engine import BRIEF_TYPES, REPORT_FOCUS, EngineError, QueryEngine
+from vector_store import VectorStoreManager, load_embeddings
 
-app = FastAPI(title="DocIntel Pro API", version="2.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-
-processor = DocumentProcessor()
-_vectors = None
-state = {"engine": None, "files": []}
+MAX_SESSIONS = 20            # the oldest upload is forgotten when there are more
+MAX_UPLOAD_MB = 20
 
 
-def vectors():
-    global _vectors
-    if _vectors is None:
-        _vectors = VectorStoreManager()
-    return _vectors
+def setting(name, shortest=1):
+    value = os.environ.get(name, "")
+    if len(value) < shortest:
+        raise RuntimeError("Set %s in the environment (at least %d characters)" % (name, shortest))
+    return value
+
+
+@asynccontextmanager
+async def lifespan(_):
+    setting("GROQ_API_KEY")
+    setting("API_PASSWORD", 8)
+    yield
+
+
+app = FastAPI(title="DocIntel Pro API", version="3.0.0", lifespan=lifespan)
+bearer = HTTPBearer(auto_error=False)
+sessions = OrderedDict()
+lock = threading.Lock()
+
+
+@lru_cache
+def embeddings():
+    return load_embeddings()
+
+
+def check_password(login: HTTPAuthorizationCredentials | None = Depends(bearer)):
+    if not login or not hmac.compare_digest(login.credentials.encode(), setting("API_PASSWORD", 8).encode()):
+        raise HTTPException(401, "The password is not correct")
+
+
+protected = [Depends(check_password)]
+
+
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
 
 
 class QueryRequest(BaseModel):
-    question: str
-    history: Optional[list] = None
+    session_id: str
+    question: str = Field(min_length=1, max_length=1000)
+    history: List[Message] = []
 
 
 class BriefRequest(BaseModel):
-    focus: str = "General"
-    doc_type: str = "Report or business document"
-    coverage: str = "full"
+    session_id: str
+    focus: Literal[tuple(REPORT_FOCUS)] = "General"
+    doc_type: Literal[tuple(BRIEF_TYPES)] = "Report or business document"
+    coverage: Literal["full", "quick"] = "full"
+
+
+def get_engine(session_id):
+    with lock:
+        engine = sessions.get(session_id)
+        if not engine:
+            raise HTTPException(404, "Unknown session_id. Upload the documents again")
+        sessions.move_to_end(session_id)
+        return engine
+
+
+def run(task):
+    try:
+        return task()
+    except EngineError as exc:
+        raise HTTPException(502, str(exc))
 
 
 @app.get("/health")
-async def health():
-    return {"status": "healthy", "documents": state["files"]}
+def health():
+    return {"status": "healthy"}
 
 
-@app.post("/process-documents")
-async def process_documents(files: List[UploadFile] = File(...)):
-    api_key = os.environ.get("GROQ_API_KEY")
-    if not api_key:
-        raise HTTPException(500, "Set the GROQ_API_KEY environment variable on the server")
-    tmp_dir = tempfile.mkdtemp()
-    paths, names = [], []
+@app.post("/process-documents", dependencies=protected)
+def process_documents(files: List[UploadFile] = File(...)):
+    uploads, size = [], 0
     for f in files:
-        path = os.path.join(tmp_dir, os.path.basename(f.filename or "upload"))
-        with open(path, "wb") as fh:
-            fh.write(await f.read())
-        paths.append(path)
-        names.append(f.filename)
-    result = processor.process_documents(paths, display_names=names)
-    for p in paths:
-        os.remove(p)
+        data = f.file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
+        size += len(data)
+        if size > MAX_UPLOAD_MB * 1024 * 1024:
+            raise HTTPException(413, "The files are too large. The limit is %d MB together" % MAX_UPLOAD_MB)
+        uploads.append((f.filename or "upload", data))
+    result = DocumentProcessor().process_uploads(uploads)
     if not result.chunks:
         raise HTTPException(400, {"error": "No readable text", "failures": result.failures, "no_text": result.no_text})
-    store = vectors().create_vector_store(result.chunks)
-    engine = QueryEngine(store, units=result.units)
-    engine.initialize_llm(api_key, model=os.environ.get("GROQ_MODEL"), brief_model=os.environ.get("GROQ_BRIEF_MODEL"))
-    state["engine"], state["files"] = engine, sorted({d.metadata["source"] for d in result.units})
-    return {"files": state["files"], "chunks": len(result.chunks),
-            "no_text": result.no_text, "failures": result.failures}
+    engine = QueryEngine(VectorStoreManager(embeddings=embeddings()).create_vector_store(result.chunks), units=result.units)
+    engine.initialize_llm(setting("GROQ_API_KEY"))
+    session_id = uuid.uuid4().hex
+    with lock:
+        sessions[session_id] = engine
+        while len(sessions) > MAX_SESSIONS:
+            sessions.popitem(last=False)
+    return {"session_id": session_id, "files": sorted({d.metadata["source"] for d in result.units}),
+            "chunks": len(result.chunks), "no_text": result.no_text, "failures": result.failures}
 
 
-@app.post("/query")
-async def query(req: QueryRequest):
-    if not state["engine"]:
-        raise HTTPException(400, "Process documents first")
-    try:
-        return state["engine"].query(req.question, history=req.history)
-    except Exception as exc:
-        raise HTTPException(500, str(exc))
+@app.post("/query", dependencies=protected)
+def query(req: QueryRequest):
+    engine = get_engine(req.session_id)
+    return run(lambda: engine.query(req.question, history=[m.model_dump() for m in req.history]))
 
 
-@app.post("/brief")
-async def brief(req: BriefRequest):
-    if not state["engine"]:
-        raise HTTPException(400, "Process documents first")
-    try:
-        return state["engine"].executive_brief(req.focus, doc_type=req.doc_type, coverage=req.coverage)
-    except Exception as exc:
-        raise HTTPException(500, str(exc))
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+@app.post("/brief", dependencies=protected)
+def brief(req: BriefRequest):
+    engine = get_engine(req.session_id)
+    return run(lambda: engine.executive_brief(req.focus, doc_type=req.doc_type, coverage=req.coverage))
